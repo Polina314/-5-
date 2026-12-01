@@ -1,6 +1,8 @@
 using System.Collections;
 using UnityEngine;
 using UnityEngine.UI;
+using UnityEngine.Events;
+using UnityEngine.SceneManagement;
 #if UNITY_EDITOR
 using System;
 using System.Linq;
@@ -8,7 +10,6 @@ using UnityEditor;
 using UnityEditor.Events;
 using UnityEditor.SceneManagement;
 using UnityEngine.EventSystems;
-using UnityEngine.Events;
 using Object = UnityEngine.Object;
 using Random = UnityEngine.Random;
 #endif
@@ -18,7 +19,7 @@ public sealed class Ward313Chapter : MonoBehaviour
 {
     public enum EndingChoice { None, ReturnItems, Run }
 
-    enum Stage { WaitingForDoor, DoorOpen, Exploring, Inspecting, Flashback, Encounter, Choice, Finished }
+    enum Stage { WaitingForDoor, DoorOpen, Exploring, Flashback, Encounter, Choice, Finished }
 
     [Header("Палата и игрок")]
     [SerializeField] internal PlayerInteraction interaction;
@@ -29,6 +30,8 @@ public sealed class Ward313Chapter : MonoBehaviour
     [SerializeField] internal string doorPrompt;
     [SerializeField] internal BoxCollider exitBarrier;
     [SerializeField] internal Transform threshold, doorHinge;
+    [SerializeField] internal Bounds roomBounds;
+    [SerializeField] internal GameObject patient;
     [SerializeField] internal GameObject signTarget, dustTarget;
     [SerializeField] internal Collider clockTarget, monitorTarget, headTarget;
     [SerializeField] internal Transform dustView;
@@ -58,6 +61,121 @@ public sealed class Ward313Chapter : MonoBehaviour
     bool monitorMuted, standardCrosshairWasEnabled;
     Coroutine heartbeat;
     AudioClip pulse, stinger, hum;
+    TextMesh clockLabel, patientLabel;
+    Material clockLabelMaterial, patientLabelMaterial;
+    MeshRenderer clockTextRenderer, patientTextRenderer;
+    InteractEvent bedInspection, dustInspection, monitorInspection;
+
+    void Awake()
+    {
+        // Препятствие появляется только после того, как игрок оказался внутри.
+        exitBarrier.enabled = false;
+        patient.SetActive(true);
+        headTarget.gameObject.SetActive(false);
+        clockTarget.gameObject.SetActive(false);
+        SetUpWorldText();
+        bedInspection = AddInspection(FindRoomFurniture("Bed_Hospital_Burned", headTarget.transform.position), InspectSign);
+        dustInspection = AddInspection(FindRoomFurniture("Nightstand_Burned_313", dustTarget.transform.position), InspectDust);
+        monitorInspection = AddInspection(monitorTarget, InspectMonitor);
+
+        foreach (MeshFilter shell in FindObjectsOfType<MeshFilter>())
+        {
+            if (shell.name != "Комната 313" || shell.sharedMesh == null ||
+                !shell.TryGetComponent(out MeshRenderer renderer) || !roomBounds.Contains(renderer.bounds.center))
+                continue;
+
+            foreach (MeshCollider existing in shell.GetComponents<MeshCollider>())
+                if (existing.enabled && !existing.isTrigger && existing.sharedMesh == shell.sharedMesh)
+                    return;
+
+            shell.gameObject.AddComponent<MeshCollider>().sharedMesh = shell.sharedMesh;
+            return;
+        }
+    }
+
+    void SetUpWorldText()
+    {
+        clockLabel = clockTarget.GetComponentInChildren<TextMesh>(true);
+        patientLabel = signTarget.GetComponentInChildren<TextMesh>(true);
+        Transform backing = signTarget.transform.Find("Основа");
+        if (backing != null) backing.gameObject.SetActive(false);
+        Vector3 labelPosition = signTarget.transform.position;
+        labelPosition.y = headTarget.transform.position.y - 0.12f;
+        signTarget.transform.position = labelPosition;
+
+        Shader shader = Resources.Load<Shader>("Ward313TextDepth");
+        if (shader == null)
+        {
+            if (clockLabel != null) clockLabel.gameObject.SetActive(false);
+            if (patientLabel != null) patientLabel.gameObject.SetActive(false);
+            Debug.LogError("Палата 313: не найден Resources/Ward313TextDepth.shader.", this);
+            return;
+        }
+
+        clockLabelMaterial = ApplyWorldTextMaterial(clockLabel, shader, 0.020f, out clockTextRenderer);
+        patientLabelMaterial = ApplyWorldTextMaterial(patientLabel, shader, 0.016f, out patientTextRenderer);
+        Font.textureRebuilt += RefreshWorldTextAtlas;
+    }
+
+    static Material ApplyWorldTextMaterial(TextMesh label, Shader shader, float characterSize,
+        out MeshRenderer renderer)
+    {
+        renderer = label != null ? label.GetComponent<MeshRenderer>() : null;
+        if (renderer == null || label.font == null) return null;
+        label.characterSize = characterSize;
+        label.color = new Color(0.57f, 0.54f, 0.48f);
+        var material = new Material(shader) { mainTexture = label.font.material.mainTexture };
+        renderer.sharedMaterial = material;
+        renderer.enabled = false;
+        return material;
+    }
+
+    static void FitLabel(TextMesh label, MeshRenderer renderer, float width, float height)
+    {
+        if (renderer == null) return;
+        Bounds bounds = renderer.localBounds;
+        if (bounds.size.x <= 0f || bounds.size.y <= 0f) return;
+        float scale = Mathf.Min(1f, width / bounds.size.x, height / bounds.size.y);
+        label.transform.localScale *= scale;
+        var glyphCenter = new Vector3(bounds.center.x, bounds.center.y, 0f);
+        label.transform.localPosition -= label.transform.localRotation *
+            Vector3.Scale(label.transform.localScale, glyphCenter);
+    }
+
+    Collider FindRoomFurniture(string modelName, Vector3 near)
+    {
+        MeshCollider best = null;
+        float distance = float.PositiveInfinity;
+        foreach (MeshCollider item in FindObjectsOfType<MeshCollider>())
+        {
+            if (!item.enabled || !item.name.StartsWith(modelName, System.StringComparison.Ordinal) ||
+                !roomBounds.Contains(item.bounds.center)) continue;
+            float candidate = (item.bounds.center - near).sqrMagnitude;
+            if (candidate >= distance) continue;
+            best = item;
+            distance = candidate;
+        }
+        return best;
+    }
+
+    static InteractEvent AddInspection(Collider target, UnityAction onInspect)
+    {
+        if (target == null || target.GetComponentInParent<IInteractable>() != null) return null;
+        InteractEvent item = target.gameObject.AddComponent<InteractEvent>();
+        item.prompt = "";
+        item.onInteract = new UnityEvent();
+        item.onAfterDelay = new UnityEvent();
+        item.onInteract.AddListener(onInspect);
+        return item;
+    }
+
+    void RefreshWorldTextAtlas(Font font)
+    {
+        if (clockLabelMaterial != null && clockLabel != null && clockLabel.font == font)
+            clockLabelMaterial.mainTexture = font.material.mainTexture;
+        if (patientLabelMaterial != null && patientLabel != null && patientLabel.font == font)
+            patientLabelMaterial.mainTexture = font.material.mainTexture;
+    }
 
     public void EnableDoorInteraction() => doorInteraction.prompt = doorPrompt;
 
@@ -92,9 +210,9 @@ public sealed class Ward313Chapter : MonoBehaviour
     {
         if (stage == Stage.DoorOpen)
         {
-            Vector3 local = threshold.InverseTransformPoint(player.transform.position);
-            if (local.z >= 0.53f && local.z <= 1.15f &&
-                Mathf.Abs(local.x) <= exitBarrier.size.x * 0.5f && Mathf.Abs(local.y) <= 1.5f)
+            Vector3 position = player.transform.position;
+            float depth = Vector3.Dot(position - threshold.position, threshold.forward);
+            if (depth >= 0.72f && roomBounds.Contains(position))
                 EnterWard();
             return;
         }
@@ -111,12 +229,17 @@ public sealed class Ward313Chapter : MonoBehaviour
         CheckExitAttempt();
         AimHit(2.75f, out RaycastHit aim);
         Collider hit = aim.collider;
-        bool canInspect = hit != null && aim.distance <= interaction.interactDistance &&
-            ((!signSeen && hit.gameObject == signTarget) || (!dustSeen && hit.gameObject == dustTarget));
+        bool canInspect = false;
+        if (hit != null && aim.distance <= interaction.interactDistance)
+        {
+            InteractEvent item = hit.GetComponentInParent<InteractEvent>();
+            canInspect = item != null && !string.IsNullOrEmpty(item.GetPrompt());
+        }
         ShowInspectionReticle(canInspect);
         CheckThought(hit == clockTarget, ref clockHold, ref clockSeen, "3:13… Опять это время");
-        CheckThought(hit != null && hit.gameObject == monitorTarget.gameObject,
-            ref monitorHold, ref monitorSeen, "Он жив. Все эти годы…");
+        if (monitorInspection == null)
+            CheckThought(hit != null && hit.gameObject == monitorTarget.gameObject,
+                ref monitorHold, ref monitorSeen, "Он жив. Все эти годы…");
 
         if (!signSeen || !dustSeen) return;
 
@@ -138,8 +261,16 @@ public sealed class Ward313Chapter : MonoBehaviour
         stage = Stage.Exploring;
         standardCrosshairWasEnabled = standardCrosshair != null && standardCrosshair.enabled;
         exitBarrier.enabled = true;
+        headTarget.gameObject.SetActive(true);
+        clockTarget.gameObject.SetActive(true);
         signTarget.SetActive(true);
         dustTarget.SetActive(true);
+        FitLabel(clockLabel, clockTextRenderer, 0.34f, 0.11f);
+        FitLabel(patientLabel, patientTextRenderer, 0.38f, 0.055f);
+        SetPrompt(signTarget.GetComponent<InteractEvent>(), "Осмотреть кровать");
+        SetPrompt(bedInspection, "Осмотреть кровать");
+        SetPrompt(dustInspection, "Осмотреть тумбочку");
+        SetPrompt(monitorInspection, "Осмотреть монитор");
         redLamp.gameObject.SetActive(true);
         ObjectiveUI.Instance?.SetObjective("Осмотреть палату 313");
         GameManager.Instance?.Say("…Здесь был пожар");
@@ -199,42 +330,40 @@ public sealed class Ward313Chapter : MonoBehaviour
             ~0, QueryTriggerInteraction.Ignore) || hit.collider == headTarget;
     }
 
+    static void SetPrompt(InteractEvent item, string prompt)
+    {
+        if (item != null) item.prompt = prompt;
+    }
+
     public void InspectSign()
     {
-        if (stage == Stage.Exploring && !signSeen && player.canMove)
-            StartCoroutine(Inspect(true));
+        if (stage != Stage.Exploring || signSeen || !player.canMove) return;
+        signSeen = true;
+        SetPrompt(signTarget.GetComponent<InteractEvent>(), "");
+        SetPrompt(bedInspection, "");
+        SayInspection("Зимин… Тимофей?");
     }
 
     public void InspectDust()
     {
-        if (stage == Stage.Exploring && !dustSeen && player.canMove)
-            StartCoroutine(Inspect(false));
+        if (stage != Stage.Exploring || dustSeen || !player.canMove) return;
+        dustSeen = true;
+        SetPrompt(dustTarget.GetComponent<InteractEvent>(), "");
+        SetPrompt(dustInspection, "");
+        SayInspection("Это его вещи… они были здесь");
     }
 
-    IEnumerator Inspect(bool sign)
+    void InspectMonitor()
     {
-        stage = Stage.Inspecting;
-        LockPlayer();
-        Transform camera = CameraTransform;
-        Vector3 original = camera.localPosition;
-        Quaternion rotation = camera.localRotation;
-        Vector3 target = (sign ? signTarget : dustTarget).transform.position;
-        float originalFov = interaction.playerCamera.fieldOfView;
-        // При осмотре камера наезжает, а контроллер игрока остаётся на месте.
-        Vector3 destination = sign ? Vector3.Lerp(camera.position, target, 0.40f) : dustView.position;
-        Quaternion destinationRotation = Quaternion.LookRotation(target - destination, Vector3.up);
-        yield return MoveCamera(camera, destination, destinationRotation, Mathf.Min(originalFov, 57f), 0.38f);
-        GameManager.Instance?.Say(sign ? "Зимин… Тимофей?" : "Это его вещи… они были здесь");
-        yield return new WaitForSeconds(1.45f);
-        yield return MoveCamera(camera, camera.parent.TransformPoint(original),
-            camera.parent.rotation * rotation, originalFov, 0.35f);
-        camera.localPosition = original;
-        camera.localRotation = rotation;
-        if (sign) signSeen = true; else dustSeen = true;
-        (sign ? signTarget : dustTarget).GetComponent<InteractEvent>().prompt = "";
-        if (signSeen && dustSeen)
-            GameManager.Instance?.Say("Я не вижу его лица…");
-        ResumeExploring();
+        if (stage != Stage.Exploring || monitorSeen || !player.canMove) return;
+        monitorSeen = true;
+        SetPrompt(monitorInspection, "");
+        GameManager.Instance?.Say("Он жив. Все эти годы…");
+    }
+
+    void SayInspection(string line)
+    {
+        GameManager.Instance?.Say(signSeen && dustSeen ? line + "\nЯ не вижу его лица…" : line);
     }
 
     IEnumerator MoveCamera(Transform camera, Vector3 position, Quaternion rotation, float fov, float duration)
@@ -346,18 +475,77 @@ public sealed class Ward313Chapter : MonoBehaviour
         if (stage != Stage.Choice) return;
         SelectedEnding = result;
         stage = Stage.Finished;
-        returnButton.interactable = false;
-        runButton.interactable = false;
-        (result == EndingChoice.ReturnItems ? returnButton : runButton).image.color = new Color(0.57f, 0.34f, 0.24f);
-        // Пауза снова доступна после выбора, а камера остаётся на монстре.
+        ShowEnding(result);
+    }
+
+    void ShowEnding(EndingChoice result)
+    {
+        fade.SetActive(true);
+        choice.transform.SetAsLastSibling();
+        var next = Instantiate(returnButton, choice.transform);
+        next.name = "В главное меню";
+        next.onClick = new Button.ButtonClickedEvent();
+        next.onClick.AddListener(LeaveEnding);
+        var rect = (RectTransform)next.transform;
+        rect.anchoredPosition = new Vector2(0f, rect.anchoredPosition.y);
+        Text buttonLabel = next.GetComponentInChildren<Text>();
+        buttonLabel.text = "В ГЛАВНОЕ МЕНЮ";
+
+        Text resultLabel = Instantiate(buttonLabel, choice.transform);
+        resultLabel.name = "Результат выбора";
+        resultLabel.text = result == EndingChoice.ReturnItems
+            ? "Ты решила вернуть вещи."
+            : "Ты решила убежать.";
+        RectTransform resultRect = resultLabel.rectTransform;
+        resultRect.anchorMin = resultRect.anchorMax = new Vector2(0.5f, 0.5f);
+        resultRect.anchoredPosition = Vector2.zero;
+        resultRect.sizeDelta = new Vector2(650f, 80f);
+
+        returnButton.gameObject.SetActive(false);
+        runButton.gameObject.SetActive(false);
+        if (heartbeat != null) StopCoroutine(heartbeat);
+        monitor.Stop();
+        monitorGlow.enabled = false;
+    }
+
+    void LeaveEnding()
+    {
+        var pause = FindObjectOfType<PauseMenu>();
+        string menu = pause != null ? pause.mainMenuSceneName : "MainMenu";
+        if (!string.IsNullOrEmpty(menu) && Application.CanStreamedLevelBeLoaded(menu))
+        {
+            Time.timeScale = 1f;
+            AudioListener.pause = false;
+            SceneManager.LoadScene(menu);
+            return;
+        }
+
+        // При запуске отдельной сцены меню может отсутствовать в Build Settings.
+        fade.SetActive(false);
+        choice.SetActive(false);
         pauseBlocker.SetActive(false);
+        exitBarrier.enabled = false;
+        watcher.SetActive(false);
+        player.canMove = true;
+        interaction.enabled = true;
+        flashlight.enabled = true;
+        ShowInspectionReticle(false);
+        Cursor.lockState = CursorLockMode.Locked;
+        Cursor.visible = false;
+        GameManager.Instance?.Say("Главное меню не добавлено в список сцен.");
     }
 
     void LateUpdate()
     {
-        if (stage != Stage.Finished || PauseMenu.IsPaused) return;
-        Cursor.lockState = CursorLockMode.None;
-        Cursor.visible = true;
+        UpdateLabelVisibility(clockTextRenderer, 2.2f);
+        UpdateLabelVisibility(patientTextRenderer, 2.0f);
+    }
+
+    void UpdateLabelVisibility(MeshRenderer label, float range)
+    {
+        if (label != null)
+            label.enabled = stage == Stage.Exploring &&
+                (label.transform.position - CameraTransform.position).sqrMagnitude <= range * range;
     }
 
     void LockPlayer()
@@ -377,16 +565,6 @@ public sealed class Ward313Chapter : MonoBehaviour
         ring.SetActive(active);
         if (standardCrosshair != null)
             standardCrosshair.enabled = standardCrosshairWasEnabled && !active;
-    }
-
-    void ResumeExploring()
-    {
-        stage = Stage.Exploring;
-        flashlight.enabled = true;
-        interaction.enabled = true;
-        player.canMove = true;
-        ShowInspectionReticle(false);
-        pauseBlocker.SetActive(false);
     }
 
     IEnumerator PulseMonitor()
@@ -420,6 +598,9 @@ public sealed class Ward313Chapter : MonoBehaviour
 
     void OnDestroy()
     {
+        Font.textureRebuilt -= RefreshWorldTextAtlas;
+        if (clockLabelMaterial != null) Destroy(clockLabelMaterial);
+        if (patientLabelMaterial != null) Destroy(patientLabelMaterial);
         if (pulse != null) Destroy(pulse);
         if (stinger != null) Destroy(stinger);
         if (hum != null) Destroy(hum);
@@ -427,7 +608,7 @@ public sealed class Ward313Chapter : MonoBehaviour
 }
 
 #if UNITY_EDITOR
-// В том же файле, чтобы для установки было достаточно скопировать один .cs.
+// Сборщик создаёт объекты и связи пятой главы.
 public static class Ward313ChapterBuilder
 {
     const string Command = "Собрать главу 5 по сценарию";
@@ -473,10 +654,14 @@ public static class Ward313ChapterBuilder
             var useDoor = Require(door.GetComponent<InteractEvent>(), "InteractEvent на Door313");
             var reference = Require(sequence.staticMonster, "монстр в финале главы 4");
 
+            var shell = Require(roots.SelectMany(root => root.GetComponentsInChildren<MeshRenderer>(true))
+                .FirstOrDefault(renderer => renderer.name == "Комната 313" && renderer.bounds.Contains(bed.bounds.center)),
+                "модель Комната 313 на третьем этаже");
             var colliders = roots.SelectMany(root => root.GetComponentsInChildren<MeshCollider>(true)).ToArray();
-            var gurney = FindFurniture(colliders, "Gurney_313", bed.bounds.center);
-            var nightstand = FindFurniture(colliders, "Nightstand_Burned_313", bed.bounds.center);
-            var monitor = FindFurniture(colliders, "Cardio_Monitor", bed.bounds.center);
+            var patientBed = FindFurniture(colliders, "Bed_Hospital_Burned", shell.bounds, bed.bounds.center);
+            var nightstand = FindFurniture(colliders, "Nightstand_Burned_313", shell.bounds, bed.bounds.center);
+            var monitor = FindFurniture(colliders, "Cardio_Monitor", shell.bounds, bed.bounds.center);
+            EnsureShellCollider(shell);
             var font = AssetDatabase.LoadAssetAtPath<Font>("Assets/Fonts/arial.ttf");
             if (font == null) font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
 
@@ -492,7 +677,8 @@ public static class Ward313ChapterBuilder
             chapter.doorInteraction = useDoor;
             chapter.doorPrompt = string.IsNullOrWhiteSpace(useDoor.prompt) ? "Открыть дверь 313" : useDoor.prompt;
 
-            BuildWard(chapter, entrance.bounds, gurney.bounds, nightstand.bounds, monitor, reference, font);
+            chapter.roomBounds = shell.bounds;
+            BuildWard(chapter, entrance.bounds, patientBed, nightstand.bounds, monitor, reference, font);
             BuildUI(chapter, font);
             ConnectDoor(sequence, useDoor, chapter);
             Undo.RecordObject(pause, Command);
@@ -521,14 +707,23 @@ public static class Ward313ChapterBuilder
         return component;
     }
 
-    static MeshCollider FindFurniture(MeshCollider[] colliders, string model, Vector3 near)
+    static MeshCollider FindFurniture(MeshCollider[] colliders, string model, Bounds room, Vector3 near)
     {
         string path = Furniture + model + ".fbx";
         return Require(colliders
             .Where(collider => collider.enabled && collider.gameObject.activeInHierarchy &&
-                collider.sharedMesh != null && AssetDatabase.GetAssetPath(collider.sharedMesh) == path)
+                collider.sharedMesh != null && AssetDatabase.GetAssetPath(collider.sharedMesh) == path &&
+                room.Contains(collider.bounds.center))
             .OrderBy(collider => (collider.bounds.center - near).sqrMagnitude)
             .FirstOrDefault(), model + " в палате");
+    }
+
+    static void EnsureShellCollider(MeshRenderer shell)
+    {
+        var mesh = Require(shell.GetComponent<MeshFilter>(), "сетка стен палаты 313").sharedMesh;
+        if (shell.GetComponents<MeshCollider>().Any(collider =>
+            collider.enabled && !collider.isTrigger && collider.sharedMesh == mesh)) return;
+        Undo.AddComponent<MeshCollider>(shell.gameObject).sharedMesh = mesh;
     }
 
     static void ConnectDoor(Door313Sequence sequence, InteractEvent useDoor, Ward313Chapter chapter)
@@ -552,38 +747,37 @@ public static class Ward313ChapterBuilder
         PrefabUtility.RecordPrefabInstancePropertyModifications(sequence);
     }
 
-    static void BuildWard(Ward313Chapter chapter, Bounds entrance, Bounds gurney, Bounds nightstand,
+    static void BuildWard(Ward313Chapter chapter, Bounds entrance, MeshCollider patientBed, Bounds nightstand,
         MeshCollider monitor, GameObject watcherSource, Font font)
     {
         Transform root = chapter.transform;
-        Vector3 inward = FlatDirection(gurney.center - entrance.center);
+        Bounds bed = patientBed.bounds;
+        Vector3 inward = FlatDirection(chapter.roomBounds.center - entrance.center);
         // Проём в сцене ориентирован вдоль ближайшей оси больницы.
         inward = Mathf.Abs(inward.x) > Mathf.Abs(inward.z)
             ? Vector3.right * Mathf.Sign(inward.x)
             : Vector3.forward * Mathf.Sign(inward.z);
-        chapter.threshold = ObjectAt("Порог", root, entrance.center).transform;
-        chapter.threshold.rotation = Quaternion.LookRotation(inward, Vector3.up);
-        Vector3 right = chapter.threshold.right;
-        float width = Mathf.Abs(Vector3.Dot(right, entrance.size));
         var panel = Require(chapter.door.GetComponentInChildren<Collider>(true), "коллайдер двери 313");
         Bounds doorBounds = panel.bounds;
-        float panelWidth = Mathf.Abs(Vector3.Dot(right, doorBounds.size));
-        Vector3 hinge = panelWidth > 0.1f
-            ? doorBounds.center + right * panelWidth * 0.5f
-            : entrance.center + right * width * 0.25f;
+        var opening = doorBounds.size.sqrMagnitude > 0.01f ? doorBounds : entrance;
+        chapter.threshold = ObjectAt("Порог", root, opening.center).transform;
+        chapter.threshold.rotation = Quaternion.LookRotation(inward, Vector3.up);
+        Vector3 right = chapter.threshold.right;
+        float width = Mathf.Abs(Vector3.Dot(right, opening.size));
+        Vector3 hinge = opening.center + right * width * 0.5f;
         chapter.doorHinge = ObjectAt("Петля двери 313", root, hinge).transform;
-        var barrier = ObjectAt("Ограничитель выхода", chapter.threshold, entrance.center)
+        var barrier = ObjectAt("Ограничитель выхода", chapter.threshold, opening.center)
             .AddComponent<BoxCollider>();
-        barrier.size = new Vector3(width, entrance.size.y, 0.12f);
+        barrier.size = new Vector3(width + 0.12f, opening.size.y, 0.12f);
         barrier.enabled = false;
         chapter.exitBarrier = barrier;
 
-        Vector3 headward = gurney.size.x > gurney.size.z ? Vector3.right : Vector3.forward;
-        if (Vector3.Dot(headward, inward) < 0f) headward = -headward;
-        Vector3 hipPosition = new Vector3(gurney.center.x, gurney.max.y - 0.035f, gurney.center.z);
+        Vector3 headward = FlatDirection(patientBed.transform.forward);
+        // У этой кровати матрас ниже изголовья, поэтому высоту берём от пола.
+        Vector3 hipPosition = new Vector3(bed.center.x, bed.min.y + bed.size.y * 0.68f, bed.center.z);
         BuildPatient(chapter, hipPosition, headward);
 
-        Vector3 roomCenter = Vector3.Lerp(entrance.center, gurney.center, 0.55f);
+        Vector3 roomCenter = chapter.roomBounds.center;
         Vector3 dust = new Vector3(nightstand.center.x, nightstand.max.y + 0.025f, nightstand.center.z);
         chapter.dustTarget = Target("Следы в пыли", root, dust, Quaternion.identity,
             new Vector3(nightstand.size.x * 0.94f, 0.055f, nightstand.size.z * 0.94f));
@@ -592,11 +786,11 @@ public static class Ward313ChapterBuilder
         chapter.dustView = ObjectAt("Вид на тумбочку", root, dust + 0.70f * Vector3.up + 0.29f * toCenter).transform;
         chapter.dustTarget.SetActive(false);
 
-        Vector3 signPosition = hipPosition - headward * (Mathf.Max(gurney.extents.x, gurney.extents.z) - 0.11f)
-            + Vector3.up * 0.25f;
-        Vector3 signInward = FlatDirection(signPosition - entrance.center);
+        Vector3 bedside = FlatDirection(roomCenter - hipPosition);
+        Vector3 signPosition = hipPosition + bedside * 0.54f + Vector3.up * 0.39f;
+        Vector3 signInward = -bedside;
         var plate = Plaque("Табличка пациента", root, signPosition, signInward,
-            new Vector3(0.43f, 0.15f, 0.025f), "Зимин Т. Е.", font, 0.035f);
+            new Vector3(0.43f, 0.15f, 0.025f), "Зимин Т. Е.", font, 0.016f, false);
         SetInspection(plate, "Осмотреть табличку", chapter.InspectSign);
         chapter.signTarget = plate;
         plate.SetActive(false);
@@ -605,7 +799,8 @@ public static class Ward313ChapterBuilder
         Vector3 clockInward = FlatDirection(monitorCenter - entrance.center);
         Vector3 clockPosition = monitorCenter + Vector3.up * 0.91f - clockInward * 0.06f;
         chapter.clockTarget = Plaque("Часы 3:13", root, clockPosition, clockInward,
-            new Vector3(0.45f, 0.20f, 0.032f), "3:13", font, 0.068f).GetComponent<Collider>();
+            new Vector3(0.45f, 0.20f, 0.032f), "3:13", font, 0.020f).GetComponent<Collider>();
+        chapter.clockTarget.gameObject.SetActive(false);
         chapter.monitorTarget = monitor;
         chapter.monitor = Source("Писк кардиомонитора", root, monitorCenter, 0.65f, 6f);
         chapter.monitorGlow = Lamp("Импульс монитора", root,
@@ -622,7 +817,7 @@ public static class Ward313ChapterBuilder
         flicker.maxDelay = 0.60f;
         chapter.redLamp.gameObject.SetActive(false);
 
-        Vector3 feet = new Vector3(entrance.center.x, gurney.min.y, entrance.center.z) - inward * 0.15f;
+        Vector3 feet = new Vector3(entrance.center.x, bed.min.y, entrance.center.z) - inward * 0.15f;
         chapter.watcher = Object.Instantiate(watcherSource, root, true);
         Undo.RegisterCreatedObjectUndo(chapter.watcher, Command);
         chapter.watcher.name = "Монстр в проёме";
@@ -640,7 +835,7 @@ public static class Ward313ChapterBuilder
         chapter.watcher.SetActive(false);
         chapter.doorSound = Source("Звук со стороны двери", root, feet + Vector3.up * 1.2f, 1f, 12f);
         chapter.creak = AssetDatabase.LoadAssetAtPath<AudioClip>("Assets/Sound/door_slam.wav");
-        chapter.doorwayHum = Source("Гул ламп в проёме", root, lampPoint, 0.12f, 7f);
+        chapter.doorwayHum = Source("Гул ламп в проёме", root, entrance.center, 0.12f, 7f);
         chapter.doorwayHum.loop = true;
     }
 
@@ -659,7 +854,8 @@ public static class Ward313ChapterBuilder
         var asset = Require(AssetDatabase.LoadAssetAtPath<GameObject>("Assets/Models/Boy_for_Unity/Boy.fbx"), "модель Boy.fbx");
         var patient = (GameObject)PrefabUtility.InstantiatePrefab(asset, chapter.transform);
         Undo.RegisterCreatedObjectUndo(patient, Command);
-        patient.name = "Зимин Т. Е. на каталке";
+        patient.name = "Зимин Т. Е. на кровати в палате 313";
+        chapter.patient = patient;
         patient.transform.rotation = Quaternion.LookRotation(Vector3.down, headward);
 
         Transform[] bones = patient.GetComponentsInChildren<Transform>(true);
@@ -685,6 +881,7 @@ public static class Ward313ChapterBuilder
             head.position + 0.09f * headward + 0.075f * Vector3.up,
             Quaternion.LookRotation(headward, Vector3.up), new Vector3(0.22f, 0.22f, 0.29f));
         chapter.headTarget = headHitbox.GetComponent<Collider>();
+        headHitbox.SetActive(false);
     }
 
     static bool BoneNamed(Transform bone, string name) =>
@@ -718,17 +915,20 @@ public static class Ward313ChapterBuilder
     }
 
     static GameObject Plaque(string name, Transform parent, Vector3 position, Vector3 direction, Vector3 size,
-        string value, Font font, float characterSize)
+        string value, Font font, float characterSize, bool withBacking = true)
     {
         var board = Target(name, parent, position, Quaternion.LookRotation(direction, Vector3.up), size);
-        var surface = GameObject.CreatePrimitive(PrimitiveType.Cube);
-        Undo.RegisterCreatedObjectUndo(surface, Command);
-        surface.name = "Основа";
-        surface.transform.SetParent(board.transform, false);
-        surface.transform.localScale = size;
-        Object.DestroyImmediate(surface.GetComponent<Collider>());
-        var material = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/Burned.mat");
-        if (material != null) surface.GetComponent<Renderer>().sharedMaterial = material;
+        if (withBacking)
+        {
+            var surface = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            Undo.RegisterCreatedObjectUndo(surface, Command);
+            surface.name = "Основа";
+            surface.transform.SetParent(board.transform, false);
+            surface.transform.localScale = size;
+            Object.DestroyImmediate(surface.GetComponent<Collider>());
+            var material = AssetDatabase.LoadAssetAtPath<Material>("Assets/Materials/Burned.mat");
+            if (material != null) surface.GetComponent<Renderer>().sharedMaterial = material;
+        }
 
         var label = ObjectAt(value, board.transform, board.transform.TransformPoint(0f, 0f, -size.z * 0.5f - 0.004f))
             .AddComponent<TextMesh>();
