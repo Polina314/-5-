@@ -177,7 +177,7 @@ public static class Chapter4Builder
         zone313.SetActive(false);
 
         // все вещи собраны → в тупик к палате 313
-        UnityEventTools.AddStringPersistentListener(hud.onAllCollected, objective.SetObjective, "Найти место, где была палата 313 (тупик коридора по плану эвакуации)");
+        UnityEventTools.AddStringPersistentListener(hud.onAllCollected, objective.SetObjective, "Найти место, где была палата 313");
         UnityEventTools.AddStringPersistentListener(hud.onAllCollected, gm.Say, "Все его вещи у меня... По плану палата 313 была в тупике коридора.");
         UnityEventTools.AddBoolPersistentListener(hud.onAllCollected, zone313.SetActive, true);
 

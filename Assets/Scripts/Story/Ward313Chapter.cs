@@ -21,6 +21,8 @@ public sealed class Ward313Chapter : MonoBehaviour
 
     enum Stage { WaitingForDoor, DoorOpen, Exploring, Flashback, Encounter, Choice, Finished }
 
+    internal const float PatientLabelCharacterSize = 0.032f;
+
     [Header("Палата и игрок")]
     [SerializeField] internal PlayerInteraction interaction;
     [SerializeField] internal FirstPersonController player;
@@ -59,7 +61,8 @@ public sealed class Ward313Chapter : MonoBehaviour
     bool signSeen, dustSeen, clockSeen, monitorSeen, exitThought, hintReady;
     float clockHold, monitorHold, faceHold, timeSinceInspect;
     bool monitorMuted, standardCrosshairWasEnabled;
-    Coroutine heartbeat;
+    Coroutine heartbeat, inspectionZoom;
+    float inspectionFov;
     AudioClip pulse, stinger, hum;
     TextMesh clockLabel, patientLabel;
     Material clockLabelMaterial, patientLabelMaterial;
@@ -73,11 +76,15 @@ public sealed class Ward313Chapter : MonoBehaviour
         patient.SetActive(true);
         headTarget.gameObject.SetActive(false);
         clockTarget.gameObject.SetActive(false);
-        SetUpWorldText();
-        bedInspection = AddInspection(FindRoomFurniture("Bed_Hospital_Burned", headTarget.transform.position), InspectSign);
+        Collider patientBed = FindRoomFurniture("Bed_Hospital_Burned", headTarget.transform.position);
+        SetUpWorldText(EnsureRoomShell(), patientBed);
+        bedInspection = AddInspection(patientBed, InspectSign);
         dustInspection = AddInspection(FindRoomFurniture("Nightstand_Burned_313", dustTarget.transform.position), InspectDust);
         monitorInspection = AddInspection(monitorTarget, InspectMonitor);
+    }
 
+    MeshCollider EnsureRoomShell()
+    {
         foreach (MeshFilter shell in FindObjectsOfType<MeshFilter>())
         {
             if (shell.name != "Комната 313" || shell.sharedMesh == null ||
@@ -86,14 +93,16 @@ public sealed class Ward313Chapter : MonoBehaviour
 
             foreach (MeshCollider existing in shell.GetComponents<MeshCollider>())
                 if (existing.enabled && !existing.isTrigger && existing.sharedMesh == shell.sharedMesh)
-                    return;
+                    return existing;
 
-            shell.gameObject.AddComponent<MeshCollider>().sharedMesh = shell.sharedMesh;
-            return;
+            var collider = shell.gameObject.AddComponent<MeshCollider>();
+            collider.sharedMesh = shell.sharedMesh;
+            return collider;
         }
+        return null;
     }
 
-    void SetUpWorldText()
+    void SetUpWorldText(MeshCollider roomShell, Collider patientBed)
     {
         clockLabel = clockTarget.GetComponentInChildren<TextMesh>(true);
         patientLabel = signTarget.GetComponentInChildren<TextMesh>(true);
@@ -113,8 +122,30 @@ public sealed class Ward313Chapter : MonoBehaviour
         }
 
         clockLabelMaterial = ApplyWorldTextMaterial(clockLabel, shader, 0.020f, out clockTextRenderer);
-        patientLabelMaterial = ApplyWorldTextMaterial(patientLabel, shader, 0.016f, out patientTextRenderer);
+        patientLabelMaterial = ApplyWorldTextMaterial(patientLabel, shader, PatientLabelCharacterSize, out patientTextRenderer);
+        if (patientLabelMaterial != null)
+        {
+            PlacePatientLabelOnWall(roomShell, patientBed);
+            patientLabel.color = new Color(0.74f, 0.70f, 0.63f);
+        }
         Font.textureRebuilt += RefreshWorldTextAtlas;
+    }
+
+    void PlacePatientLabelOnWall(MeshCollider roomShell, Collider patientBed)
+    {
+        Vector3 head = headTarget.transform.position;
+        Vector3 origin = patientBed != null ? patientBed.bounds.center : head;
+        origin.y = head.y + 0.85f;
+
+        // Кровать Зимина стоит вдоль стены с меньшей координатой Z.
+        float distanceToBounds = origin.z - roomBounds.min.z;
+        var ray = new Ray(origin, Vector3.back);
+        Vector3 wallPoint = roomShell != null && roomShell.Raycast(ray, out RaycastHit hit, distanceToBounds + 0.05f)
+            ? hit.point
+            : new Vector3(origin.x, origin.y, roomBounds.min.z + 0.10f);
+
+        patientLabel.transform.SetPositionAndRotation(
+            wallPoint + Vector3.forward * 0.015f, Quaternion.LookRotation(Vector3.back, Vector3.up));
     }
 
     static Material ApplyWorldTextMaterial(TextMesh label, Shader shader, float characterSize,
@@ -160,11 +191,19 @@ public sealed class Ward313Chapter : MonoBehaviour
 
     static InteractEvent AddInspection(Collider target, UnityAction onInspect)
     {
-        if (target == null || target.GetComponentInParent<IInteractable>() != null) return null;
-        InteractEvent item = target.gameObject.AddComponent<InteractEvent>();
+        if (target == null) return null;
+
+        IInteractable existing = target.GetComponentInParent<IInteractable>();
+        InteractEvent item = existing as InteractEvent;
+        if (item == null)
+        {
+            if (existing != null) return null;
+            item = target.gameObject.AddComponent<InteractEvent>();
+        }
+
         item.prompt = "";
-        item.onInteract = new UnityEvent();
-        item.onAfterDelay = new UnityEvent();
+        item.onInteract ??= new UnityEvent();
+        item.onAfterDelay ??= new UnityEvent();
         item.onInteract.AddListener(onInspect);
         return item;
     }
@@ -266,7 +305,7 @@ public sealed class Ward313Chapter : MonoBehaviour
         signTarget.SetActive(true);
         dustTarget.SetActive(true);
         FitLabel(clockLabel, clockTextRenderer, 0.34f, 0.11f);
-        FitLabel(patientLabel, patientTextRenderer, 0.38f, 0.055f);
+        FitLabel(patientLabel, patientTextRenderer, 0.76f, 0.11f);
         SetPrompt(signTarget.GetComponent<InteractEvent>(), "Осмотреть кровать");
         SetPrompt(bedInspection, "Осмотреть кровать");
         SetPrompt(dustInspection, "Осмотреть тумбочку");
@@ -341,6 +380,7 @@ public sealed class Ward313Chapter : MonoBehaviour
         signSeen = true;
         SetPrompt(signTarget.GetComponent<InteractEvent>(), "");
         SetPrompt(bedInspection, "");
+        ZoomForInspection();
         SayInspection("Зимин… Тимофей?");
     }
 
@@ -350,6 +390,7 @@ public sealed class Ward313Chapter : MonoBehaviour
         dustSeen = true;
         SetPrompt(dustTarget.GetComponent<InteractEvent>(), "");
         SetPrompt(dustInspection, "");
+        ZoomForInspection();
         SayInspection("Это его вещи… они были здесь");
     }
 
@@ -358,7 +399,45 @@ public sealed class Ward313Chapter : MonoBehaviour
         if (stage != Stage.Exploring || monitorSeen || !player.canMove) return;
         monitorSeen = true;
         SetPrompt(monitorInspection, "");
+        ZoomForInspection();
         GameManager.Instance?.Say("Он жив. Все эти годы…");
+    }
+
+    public void ZoomForInspection()
+    {
+        if (stage != Stage.Exploring || !player.canMove || inspectionZoom != null) return;
+
+        Camera camera = interaction.playerCamera;
+        inspectionFov = camera.fieldOfView;
+        inspectionZoom = StartCoroutine(PlayInspectionZoom(camera));
+    }
+
+    IEnumerator PlayInspectionZoom(Camera camera)
+    {
+        const float duration = 0.9f;
+        for (float elapsed = 0f; elapsed < duration; elapsed += Time.deltaTime)
+        {
+            float zoom = Mathf.Sin(Mathf.PI * elapsed / duration);
+            camera.fieldOfView = inspectionFov * (1f - 0.15f * zoom);
+            yield return null;
+        }
+        camera.fieldOfView = inspectionFov;
+        inspectionZoom = null;
+    }
+
+    void OnDisable()
+    {
+        StopInspectionZoom();
+    }
+
+    void StopInspectionZoom()
+    {
+        if (inspectionZoom == null) return;
+
+        StopCoroutine(inspectionZoom);
+        inspectionZoom = null;
+        if (interaction != null && interaction.playerCamera != null)
+            interaction.playerCamera.fieldOfView = inspectionFov;
     }
 
     void SayInspection(string line)
@@ -538,7 +617,8 @@ public sealed class Ward313Chapter : MonoBehaviour
     void LateUpdate()
     {
         UpdateLabelVisibility(clockTextRenderer, 2.2f);
-        UpdateLabelVisibility(patientTextRenderer, 2.0f);
+        if (patientTextRenderer != null)
+            patientTextRenderer.enabled = stage == Stage.Exploring;
     }
 
     void UpdateLabelVisibility(MeshRenderer label, float range)
@@ -550,6 +630,7 @@ public sealed class Ward313Chapter : MonoBehaviour
 
     void LockPlayer()
     {
+        StopInspectionZoom();
         pauseBlocker.SetActive(true);
         player.canMove = false;
         interaction.enabled = false;
@@ -772,7 +853,7 @@ public static class Ward313ChapterBuilder
         barrier.enabled = false;
         chapter.exitBarrier = barrier;
 
-        Vector3 headward = FlatDirection(patientBed.transform.forward);
+        Vector3 headward = FlatDirection(-patientBed.transform.forward);
         // У этой кровати матрас ниже изголовья, поэтому высоту берём от пола.
         Vector3 hipPosition = new Vector3(bed.center.x, bed.min.y + bed.size.y * 0.68f, bed.center.z);
         BuildPatient(chapter, hipPosition, headward);
@@ -790,7 +871,7 @@ public static class Ward313ChapterBuilder
         Vector3 signPosition = hipPosition + bedside * 0.54f + Vector3.up * 0.39f;
         Vector3 signInward = -bedside;
         var plate = Plaque("Табличка пациента", root, signPosition, signInward,
-            new Vector3(0.43f, 0.15f, 0.025f), "Зимин Т. Е.", font, 0.016f, false);
+            new Vector3(0.43f, 0.15f, 0.025f), "Зимин Т. Е.", font, Ward313Chapter.PatientLabelCharacterSize, false);
         SetInspection(plate, "Осмотреть табличку", chapter.InspectSign);
         chapter.signTarget = plate;
         plate.SetActive(false);
